@@ -18,6 +18,7 @@
 
 mod filter_optimizer;
 mod listing_table_builder;
+mod memory_pool;
 pub mod stream_schema_provider;
 
 use actix_web::Either;
@@ -29,6 +30,7 @@ use datafusion::catalog::SchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
 use datafusion::execution::{
     RecordBatchStream, SendableRecordBatchStream, SessionState, SessionStateBuilder,
 };
@@ -52,6 +54,7 @@ use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +66,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::Instrument;
 
 use self::error::ExecuteError;
+use self::memory_pool::RssAwareMemoryPool;
 pub use self::stream_schema_provider::PartialTimeFilter;
 use self::stream_schema_provider::{
     GlobalSchemaProvider, HotTierStreamKey,
@@ -327,21 +331,26 @@ impl Query {
             .with_disk_manager_builder(DiskManager::builder())
             .with_metadata_cache_limit(PARSEABLE.options.parquet_metadata_cache_size);
 
-        let (pool_size, fraction) = match PARSEABLE.options.query_memory_pool_size {
-            Some(size) => (size, 1.),
-            None => {
-                let mut system = System::new();
-                system.refresh_memory();
-                let available_mem = if let Some(cgroup) = system.cgroup_limits() {
-                    cgroup.total_memory
-                } else {
-                    system.total_memory()
-                };
-                (available_mem as usize, 0.85)
-            }
-        };
-
-        let runtime_config = runtime_config.with_memory_limit(pool_size, fraction);
+        let mut system = System::new();
+        system.refresh_memory();
+        let total_memory = if let Some(cgroup) = system.cgroup_limits() {
+            cgroup.total_memory
+        } else {
+            system.total_memory()
+        } as usize;
+        let pool_size = PARSEABLE
+            .options
+            .query_memory_pool_size
+            .unwrap_or_else(|| total_memory.saturating_mul(85) / 100);
+        // DataFusion recommends keeping process overhead outside its pool.
+        // Guarding actual RSS at 90% also leaves room for the allocator and
+        // untracked record batches to unwind after a reservation is rejected.
+        let rss_limit = total_memory.saturating_mul(90) / 100;
+        let memory_pool = TrackConsumersPool::new(
+            RssAwareMemoryPool::new(GreedyMemoryPool::new(pool_size), rss_limit),
+            NonZeroUsize::new(5).expect("tracked consumer count is non-zero"),
+        );
+        let runtime_config = runtime_config.with_memory_pool(Arc::new(memory_pool));
         let runtime = Arc::new(runtime_config.build().unwrap());
 
         // All the config options are explained here -
