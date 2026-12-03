@@ -528,6 +528,15 @@ pub struct Options {
 
     #[arg(
         long,
+        env = "P_QUERY_MEMORY_THRESHOLD",
+        default_value = "100.0",
+        value_parser = validation::validate_nonzero_percentage,
+        help = "Memory utilization threshold percentage (>0.0-100.0) for query cancellation"
+    )]
+    pub query_memory_utilization_threshold: f32,
+
+    #[arg(
+        long,
         env = "P_RESOURCE_CHECK_ENABLED",
         default_value = "false",
         help = "Flag to enable resource check"

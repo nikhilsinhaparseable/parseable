@@ -18,7 +18,6 @@
 
 mod filter_optimizer;
 mod listing_table_builder;
-mod memory_pool;
 pub mod stream_schema_provider;
 
 use actix_web::Either;
@@ -30,7 +29,6 @@ use datafusion::catalog::SchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
 use datafusion::execution::{
     RecordBatchStream, SendableRecordBatchStream, SessionState, SessionStateBuilder,
 };
@@ -54,7 +52,6 @@ use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,11 +59,10 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::runtime::Runtime;
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::Instrument;
+use tokio_stream::wrappers::ReceiverStream;
+use tracing::{Instrument, warn};
 
 use self::error::ExecuteError;
-use self::memory_pool::RssAwareMemoryPool;
 pub use self::stream_schema_provider::PartialTimeFilter;
 use self::stream_schema_provider::{
     GlobalSchemaProvider, HotTierStreamKey,
@@ -82,6 +78,10 @@ use crate::catalog::snapshot::Snapshot;
 use crate::event::DEFAULT_TIMESTAMP_KEY;
 use crate::handlers::http::query::QueryError;
 use crate::hottier::{GLOBAL_HOTTIER, HotTierQueryGuard};
+use crate::memory::{
+    ProcessMemoryPressure, process_memory_pressure, subscribe_to_process_memory_pressure,
+    track_active_query, wait_for_process_memory_pressure,
+};
 use crate::metrics::increment_bytes_scanned_in_query_by_date;
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
@@ -245,11 +245,25 @@ async fn enough_available_memory() -> Result<(), ExecuteError> {
 /// at a time and has access to the entire thread pool, enabling better concurrent processing, and thus quicker results.
 pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
     let id = tenant_id.clone();
+    let tenant_for_log = id.as_deref().unwrap_or(DEFAULT_TENANT).to_owned();
+
+    let pressure = subscribe_to_process_memory_pressure();
+    let active_query = track_active_query();
+    if let Some(memory) = process_memory_pressure() {
+        log_query_memory_failure("rejected", &tenant_for_log, memory);
+        return Err(ExecuteError::ProcessMemoryPressure);
+    }
 
     // before executing query, check whether enough memory is available or not
     // use resource check env var as gate
     if PARSEABLE.options.resource_check_enabled {
-        enough_available_memory().await?;
+        tokio::select! {
+            result = enough_available_memory() => result?,
+            memory = wait_for_process_memory_pressure(pressure.clone()) => {
+                log_query_memory_failure("cancelled", &tenant_for_log, memory);
+                return Err(ExecuteError::ProcessMemoryPressure);
+            }
+        }
     }
     let mut task = AbortQueryOnDrop(QUERY_RUNTIME.spawn(async move {
         tokio::time::timeout(
@@ -259,25 +273,109 @@ pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String
         .await
         .map_err(|e| ExecuteError::Timeout(e, PARSEABLE.options.sql_timeout))?
     }));
-    (&mut task.0)
-        .await
-        .expect("The Join should have been successful")
+    let result = tokio::select! {
+        result = &mut task.0 => result.expect("The Join should have been successful"),
+        memory = wait_for_process_memory_pressure(pressure.clone()) => {
+            log_query_memory_failure("cancelled", &tenant_for_log, memory);
+            Err(ExecuteError::ProcessMemoryPressure)
+        }
+    };
+    if let Err(error) = &result
+        && error.is_resources_exhausted()
+    {
+        warn!(
+            tenant_id = tenant_for_log,
+            error = %error,
+            "Query failed because execution resources were exhausted"
+        );
+    }
+    match result {
+        Ok((Either::Right(stream), fields)) => Ok((
+            Either::Right(guard_stream_for_memory_pressure(
+                stream,
+                pressure,
+                active_query,
+                tenant_for_log,
+            )),
+            fields,
+        )),
+        result => result,
+    }
+}
+
+fn guard_stream_for_memory_pressure(
+    stream: SendableRecordBatchStream,
+    pressure: tokio::sync::watch::Receiver<ProcessMemoryPressure>,
+    active_query: crate::memory::ActiveQueryGuard,
+    tenant_id: String,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let stream = futures::stream::unfold(
+        (Some(stream), pressure, Some(active_query), tenant_id),
+        |(mut stream, pressure, mut active_query, tenant_id)| async move {
+            let inner = stream.as_mut()?;
+            tokio::select! {
+                biased;
+                memory = wait_for_process_memory_pressure(pressure.clone()) => {
+                    log_query_memory_failure("cancelled", &tenant_id, memory);
+                    stream.take();
+                    active_query.take();
+                    Some((
+                        Err(DataFusionError::ResourcesExhausted(
+                            "Query cancelled because process memory pressure exceeded the safe limit"
+                                .to_owned(),
+                        )),
+                        (stream, pressure, active_query, tenant_id),
+                    ))
+                }
+                next = inner.next() => next.map(|batch| {
+                    (batch, (stream, pressure, active_query, tenant_id))
+                }),
+            }
+        },
+    );
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+}
+
+fn log_query_memory_failure(action: &'static str, tenant_id: &str, memory: ProcessMemoryPressure) {
+    warn!(
+        action,
+        tenant_id,
+        memory_generation = memory.generation,
+        memory_usage_bytes = memory.usage_bytes,
+        memory_limit_bytes = memory.limit_bytes,
+        memory_available_bytes = memory.limit_bytes.saturating_sub(memory.usage_bytes),
+        memory_required_bytes = ?memory.required_bytes,
+        projected_memory_usage_bytes = memory.projected_usage_bytes,
+        memory_over_limit_bytes = memory
+            .projected_usage_bytes
+            .saturating_sub(memory.limit_bytes),
+        "Query failed due to process memory pressure"
+    );
 }
 
 /// Stop polling DataFusion as soon as the result receiver is dropped. A
 /// detached partition task must not keep scanning after its client cancels.
 async fn forward_partition_batches(
     mut stream: SendableRecordBatchStream,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<RecordBatch, DataFusionError>>,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch, DataFusionError>>,
+    pressure: tokio::sync::watch::Receiver<ProcessMemoryPressure>,
 ) {
     loop {
         tokio::select! {
             biased;
+            _ = wait_for_process_memory_pressure(pressure.clone()) => break,
             _ = tx.closed() => break,
             next = stream.next() => match next {
                 Some(batch) => {
-                    if tx.send(batch).is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_process_memory_pressure(pressure.clone()) => break,
+                        sent = tx.send(batch) => {
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 None => break,
@@ -331,26 +429,21 @@ impl Query {
             .with_disk_manager_builder(DiskManager::builder())
             .with_metadata_cache_limit(PARSEABLE.options.parquet_metadata_cache_size);
 
-        let mut system = System::new();
-        system.refresh_memory();
-        let total_memory = if let Some(cgroup) = system.cgroup_limits() {
-            cgroup.total_memory
-        } else {
-            system.total_memory()
-        } as usize;
-        let pool_size = PARSEABLE
-            .options
-            .query_memory_pool_size
-            .unwrap_or_else(|| total_memory.saturating_mul(85) / 100);
-        // DataFusion recommends keeping process overhead outside its pool.
-        // Guarding actual RSS at 90% also leaves room for the allocator and
-        // untracked record batches to unwind after a reservation is rejected.
-        let rss_limit = total_memory.saturating_mul(90) / 100;
-        let memory_pool = TrackConsumersPool::new(
-            RssAwareMemoryPool::new(GreedyMemoryPool::new(pool_size), rss_limit),
-            NonZeroUsize::new(5).expect("tracked consumer count is non-zero"),
-        );
-        let runtime_config = runtime_config.with_memory_pool(Arc::new(memory_pool));
+        let (pool_size, fraction) = match PARSEABLE.options.query_memory_pool_size {
+            Some(size) => (size, 1.),
+            None => {
+                let mut system = System::new();
+                system.refresh_memory();
+                let available_mem = if let Some(cgroup) = system.cgroup_limits() {
+                    cgroup.total_memory
+                } else {
+                    system.total_memory()
+                };
+                (available_mem as usize, 0.85)
+            }
+        };
+
+        let runtime_config = runtime_config.with_memory_limit(pool_size, fraction);
         let runtime = Arc::new(runtime_config.build().unwrap());
 
         // All the config options are explained here -
@@ -496,20 +589,24 @@ impl Query {
 
             let partition_streams = execute_stream_partitioned(plan.clone(), task_ctx.clone())?;
 
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
+            let channel_capacity = output_partitions.max(1).saturating_mul(2);
+            let (tx, rx) = tokio::sync::mpsc::channel::<
                 Result<RecordBatch, datafusion::error::DataFusionError>,
-            >();
+            >(channel_capacity);
 
             for s in partition_streams.into_iter() {
                 let wrapped =
                     PartitionedMetricMonitor::new(s, monitor_state.clone(), tenant_id.clone());
                 let tx = tx.clone();
+                let pressure = subscribe_to_process_memory_pressure();
                 let span = tracing::Span::current();
-                tokio::spawn(forward_partition_batches(Box::pin(wrapped), tx).instrument(span));
+                tokio::spawn(
+                    forward_partition_batches(Box::pin(wrapped), tx, pressure).instrument(span),
+                );
             }
             drop(tx);
 
-            let merged = UnboundedReceiverStream::new(rx);
+            let merged = ReceiverStream::new(rx);
             let final_stream = RecordBatchStreamAdapter::new(plan.schema(), merged);
             Either::Right(Box::pin(final_stream) as SendableRecordBatchStream)
         };
@@ -1196,16 +1293,32 @@ pub mod error {
         Timeout(Elapsed, u64),
         #[error("{0}: Not enough memory available to serve the request")]
         ServerBusy(Elapsed),
+        #[error("Query cancelled because process memory pressure exceeded the safe limit")]
+        ProcessMemoryPressure,
+    }
+
+    impl ExecuteError {
+        pub(super) fn is_resources_exhausted(&self) -> bool {
+            matches!(
+                self,
+                ExecuteError::Datafusion(error)
+                    if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+            )
+        }
     }
 
     impl actix_web::ResponseError for ExecuteError {
         fn status_code(&self) -> StatusCode {
             match self {
                 ExecuteError::ObjectStorage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                ExecuteError::Datafusion(_) if self.is_resources_exhausted() => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
                 ExecuteError::Datafusion(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 ExecuteError::StreamNotFound(_) => StatusCode::NOT_FOUND,
                 ExecuteError::Timeout(_, _) => StatusCode::REQUEST_TIMEOUT,
                 ExecuteError::ServerBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::ProcessMemoryPressure => StatusCode::SERVICE_UNAVAILABLE,
             }
         }
 
@@ -1213,6 +1326,34 @@ pub mod error {
             actix_web::HttpResponse::build(self.status_code())
                 .insert_header(ContentType::plaintext())
                 .body(self.to_string())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use actix_web::ResponseError;
+
+        #[test]
+        fn resources_exhausted_returns_service_unavailable() {
+            let error = ExecuteError::Datafusion(DataFusionError::Context(
+                "external sort failed".to_owned(),
+                Box::new(DataFusionError::ResourcesExhausted(
+                    "memory pool exhausted".to_owned(),
+                )),
+            ));
+
+            assert!(error.is_resources_exhausted());
+            assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        #[test]
+        fn other_datafusion_errors_remain_internal_server_errors() {
+            let error =
+                ExecuteError::Datafusion(DataFusionError::Execution("invalid input".to_owned()));
+
+            assert!(!error.is_resources_exhausted());
+            assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
 }
@@ -1313,6 +1454,7 @@ mod tests {
         AbortQueryOnDrop, DataFusionError, RecordBatch, RecordBatchStreamAdapter,
         forward_partition_batches,
     };
+    use crate::memory::subscribe_to_process_memory_pressure;
     use crate::query::{
         CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
     };
@@ -1329,8 +1471,9 @@ mod tests {
             std::task::Poll::<Option<Result<RecordBatch, DataFusionError>>>::Pending
         });
         let stream = RecordBatchStreamAdapter::new(schema, pending);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = tokio::spawn(forward_partition_batches(Box::pin(stream), tx));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let pressure = subscribe_to_process_memory_pressure();
+        let worker = tokio::spawn(forward_partition_batches(Box::pin(stream), tx, pressure));
         tokio::time::timeout(std::time::Duration::from_secs(1), polled_rx)
             .await
             .expect("partition must be polled")

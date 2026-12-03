@@ -26,9 +26,9 @@ use crate::handlers::http::cluster::send_query_request;
 use crate::handlers::http::ingest::PostError;
 use crate::handlers::http::middleware::CLUSTER_SECRET;
 use crate::handlers::http::middleware::CLUSTER_SECRET_HEADER;
-use crate::handlers::http::query::Query;
-use crate::handlers::http::query::QueryError;
-use crate::handlers::http::query::query;
+use crate::handlers::http::query::{
+    Query, QueryError, get_records_and_fields, record_batches_to_json_with_memory_budget,
+};
 use crate::metadata::SchemaVersion;
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
@@ -36,6 +36,7 @@ use crate::parseable::PARSEABLE;
 use crate::storage::ObjectStorageError;
 use crate::storage::StreamType;
 use crate::tenants::TENANT_METADATA;
+use crate::utils::actix::extract_session_key_from_req;
 use crate::utils::create_intracluster_auth_headermap;
 use crate::utils::get_tenant_id_from_request;
 use crate::utils::get_user_from_request;
@@ -43,7 +44,6 @@ use crate::utils::json::apply_generic_flattening_for_partition;
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::Responder;
-use actix_web::body::MessageBody;
 use actix_web::http::header::HeaderMap;
 use actix_web::http::header::HeaderName;
 use actix_web::http::header::HeaderValue;
@@ -73,6 +73,7 @@ use regex::Regex;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -928,15 +929,16 @@ pub async fn get_dataset_stats(
 
     let rows: Vec<QueryRow> = match &PARSEABLE.options.mode {
         Mode::Query | Mode::All => {
-            let response = query(req, query_request).await?;
-            let body_bytes = response.into_body().try_into_bytes().map_err(|_| {
-                QueryError::CustomError("error in converting response to bytes".to_string())
-            })?;
-
-            let body_str = std::str::from_utf8(&body_bytes).map_err(|_| {
-                QueryError::CustomError("error in converting response bytes to string".to_string())
-            })?;
-            serde_json::from_str(body_str).map_err(|e| QueryError::CustomError(e.to_string()))?
+            let creds = extract_session_key_from_req(&req)?;
+            let (records, _) = get_records_and_fields(&query_request, &creds, &tenant_id).await?;
+            record_batches_to_json_with_memory_budget(&records.unwrap_or_default())
+                .await?
+                .into_iter()
+                .map(|row| {
+                    serde_json::from_value(Value::Object(row))
+                        .map_err(|error| QueryError::CustomError(error.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
         }
         Mode::Prism => {
             let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);

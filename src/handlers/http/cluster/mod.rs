@@ -1949,6 +1949,23 @@ pub async fn send_query_request(
     query_request: &Query,
     tenant_id: &Option<String>,
 ) -> Result<(JsonValue, String), QueryError> {
+    send_query_request_with_billing(auth_token, query_request, tenant_id, true).await
+}
+
+pub async fn send_query_request_without_billing(
+    auth_token: Option<HeaderMap>,
+    query_request: &Query,
+    tenant_id: &Option<String>,
+) -> Result<(JsonValue, String), QueryError> {
+    send_query_request_with_billing(auth_token, query_request, tenant_id, false).await
+}
+
+async fn send_query_request_with_billing(
+    auth_token: Option<HeaderMap>,
+    query_request: &Query,
+    tenant_id: &Option<String>,
+    record_billing: bool,
+) -> Result<(JsonValue, String), QueryError> {
     let querier = get_available_querier(tenant_id).await?;
     let domain_name = querier.domain_name.clone();
 
@@ -1957,8 +1974,8 @@ pub async fn send_query_request(
     let streaming = query_request.streaming;
     let send_null = query_request.send_null;
     let uri = format!(
-        "{}api/v1/query?fields={fields}&streaming={streaming}&send_null={send_null}",
-        querier.domain_name,
+        "{}api/v1/query?fields={fields}&streaming={streaming}&send_null={send_null}&internalSkipBilling={}",
+        querier.domain_name, !record_billing,
     );
 
     let body = match serde_json::to_string(&query_request) {
@@ -2034,6 +2051,9 @@ pub async fn send_query_request(
                 Err(QueryError::Anyhow(err.into()))
             }
         }
+    } else if res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        let err_text = res.text().await?;
+        Err(QueryError::ServiceUnavailable(err_text))
     } else {
         let err_text = res.text().await?;
         Err(QueryError::JsonParse(err_text))

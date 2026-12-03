@@ -20,7 +20,10 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
-use std::sync::{Arc, LazyLock, atomic::AtomicBool};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
@@ -39,12 +42,19 @@ use tokio::{
 use tracing::{info, trace, warn};
 
 use crate::analytics::{SYS_INFO, refresh_sys_info};
+use crate::memory::{
+    active_query_count, clear_process_memory_pressure_if_generation, current_process_memory_bytes,
+    process_memory_pressure, process_rss_pressure_limit, query_memory_limit,
+    set_process_memory_pressure_with_projection, set_query_memory_limit,
+    subscribe_to_process_memory_pressure, track_active_query, wait_for_process_memory_pressure,
+};
 use crate::metrics::{
     record_disk_metrics, record_process_cpu_usage_cores, record_process_metrics_sample,
 };
 use crate::parseable::PARSEABLE;
 
 const PROCESS_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const PROCESS_MEMORY_PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(target_os = "linux")]
 const CGROUP_V2_CPU_MAX_FILE: &str = "cpu.max";
 #[cfg(target_os = "linux")]
@@ -352,6 +362,90 @@ async fn sample_process_metrics() {
 
 /// Spawn a background task to monitor system resources
 pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
+    let mut system = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    );
+    system.refresh_memory();
+    let total_memory = if let Some(cgroup) = system.cgroup_limits() {
+        cgroup.total_memory
+    } else {
+        system.total_memory()
+    } as usize;
+    let pressure_limit = process_rss_pressure_limit(
+        total_memory,
+        PARSEABLE.options.query_memory_utilization_threshold,
+    );
+    set_query_memory_limit(pressure_limit);
+    let pressure_monitor_shutdown = Arc::new(AtomicBool::new(false));
+    let pressure_thread_shutdown = Arc::clone(&pressure_monitor_shutdown);
+    std::thread::Builder::new()
+        .name("query-memory-pressure".to_owned())
+        .spawn(move || {
+            let mut previous_usage = None;
+            let mut recovery_samples = 0_u8;
+            let mut recovery_generation = None;
+            while !pressure_thread_shutdown.load(Ordering::Acquire) {
+                if let Some(usage_bytes) = current_process_memory_bytes() {
+                    // Add one recent growth delta so a rapidly growing workload
+                    // is stopped one sampling interval before the hard threshold.
+                    let growth = previous_usage
+                        .map(|previous: usize| usage_bytes.saturating_sub(previous))
+                        .unwrap_or(0);
+                    let projected_usage = usage_bytes.saturating_add(growth);
+                    previous_usage = Some(usage_bytes);
+                    // The query threshold activates only while a query is
+                    // running, then remains latched until memory has fallen
+                    // below it so cancellation has room to unwind safely.
+                    let observed_pressure = process_memory_pressure();
+                    let pressure_was_active = observed_pressure.is_some();
+                    let active = if pressure_was_active {
+                        let generation = observed_pressure.map(|pressure| pressure.generation);
+                        if generation != recovery_generation {
+                            recovery_samples = 0;
+                            recovery_generation = generation;
+                        }
+                        if usage_bytes < pressure_limit && growth == 0 {
+                            recovery_samples = recovery_samples.saturating_add(1);
+                        } else {
+                            recovery_samples = 0;
+                        }
+                        recovery_samples < 3
+                    } else {
+                        recovery_samples = 0;
+                        recovery_generation = None;
+                        projected_usage >= pressure_limit && active_query_count() > 0
+                    };
+                    let changed = if active {
+                        set_process_memory_pressure_with_projection(
+                            true,
+                            usage_bytes,
+                            pressure_limit,
+                            projected_usage,
+                        )
+                    } else if let Some(observed) = observed_pressure {
+                        clear_process_memory_pressure_if_generation(
+                            observed.generation,
+                            usage_bytes,
+                            pressure_limit,
+                        )
+                    } else {
+                        false
+                    };
+                    if changed {
+                        trace!(
+                            active,
+                            usage_bytes,
+                            projected_usage,
+                            pressure_limit,
+                            "Query memory pressure state changed"
+                        );
+                    }
+                }
+                std::thread::sleep(PROCESS_MEMORY_PRESSURE_SAMPLE_INTERVAL);
+            }
+        })
+        .expect("query memory pressure monitor thread should start");
+
     tokio::spawn(async move {
         let resource_check_interval = PARSEABLE.options.resource_check_interval;
         let mut check_interval = interval(Duration::from_secs(resource_check_interval));
@@ -405,6 +499,7 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
                                 },
                                 _ = &mut shutdown_rx => {
                                     trace!("Resource monitor shutting down");
+                                    pressure_monitor_shutdown.store(true, Ordering::Release);
                                     return;
                                 }
                             }
@@ -420,6 +515,7 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
                 }
             }
         }
+        pressure_monitor_shutdown.store(true, Ordering::Release);
     });
 }
 
@@ -440,8 +536,92 @@ pub async fn check_resource_utilization_middleware(
         return Err(ErrorServiceUnavailable(error_msg));
     }
 
-    // Continue processing the request if resource utilization is within limits
     next.call(req).await
+}
+
+/// Cancel queries when process memory exceeds the query-specific limit.
+pub async fn check_query_resource_utilization_middleware(
+    req: ServiceRequest,
+    next: Next<impl MessageBody>,
+) -> Result<ServiceResponse<impl MessageBody>, Error> {
+    let pressure = subscribe_to_process_memory_pressure();
+    let _active_query = track_active_query();
+
+    if let (Some(usage_bytes), Some(limit_bytes)) =
+        (current_process_memory_bytes(), query_memory_limit())
+        && usage_bytes >= limit_bytes
+    {
+        let memory = crate::memory::ProcessMemoryPressure {
+            generation: process_memory_pressure()
+                .map(|pressure| pressure.generation)
+                .unwrap_or_default(),
+            usage_bytes,
+            limit_bytes,
+            required_bytes: None,
+            projected_usage_bytes: usage_bytes,
+        };
+        warn_query_memory_failure(req.path(), "rejected", memory);
+        return Err(ErrorServiceUnavailable(
+            "Server memory pressure exceeded safe limit",
+        ));
+    }
+
+    if let Some(memory) = process_memory_pressure() {
+        warn!(
+            path = req.path(),
+            action = "rejected",
+            memory_generation = memory.generation,
+            memory_usage_bytes = memory.usage_bytes,
+            memory_limit_bytes = memory.limit_bytes,
+            memory_available_bytes = memory.limit_bytes.saturating_sub(memory.usage_bytes),
+            memory_required_bytes = ?memory.required_bytes,
+            projected_memory_usage_bytes = memory.projected_usage_bytes,
+            memory_over_limit_bytes = memory
+                .projected_usage_bytes
+                .saturating_sub(memory.limit_bytes),
+            "Query request failed due to process memory pressure"
+        );
+        return Err(ErrorServiceUnavailable(
+            "Server memory pressure exceeded safe limit",
+        ));
+    }
+
+    let path = req.path().to_owned();
+    tokio::select! {
+        result = next.call(req) => {
+            if let Some(memory) = process_memory_pressure() {
+                warn_query_memory_failure(&path, "cancelled", memory);
+                Err(ErrorServiceUnavailable("Server memory pressure exceeded safe limit"))
+            } else {
+                result
+            }
+        },
+        memory = wait_for_process_memory_pressure(pressure) => {
+            warn_query_memory_failure(&path, "cancelled", memory);
+            Err(ErrorServiceUnavailable("Server memory pressure exceeded safe limit"))
+        }
+    }
+}
+
+fn warn_query_memory_failure(
+    path: &str,
+    action: &'static str,
+    memory: crate::memory::ProcessMemoryPressure,
+) {
+    warn!(
+        path,
+        action,
+        memory_generation = memory.generation,
+        memory_usage_bytes = memory.usage_bytes,
+        memory_limit_bytes = memory.limit_bytes,
+        memory_available_bytes = memory.limit_bytes.saturating_sub(memory.usage_bytes),
+        memory_required_bytes = ?memory.required_bytes,
+        projected_memory_usage_bytes = memory.projected_usage_bytes,
+        memory_over_limit_bytes = memory
+            .projected_usage_bytes
+            .saturating_sub(memory.limit_bytes),
+        "Query request failed due to process memory pressure"
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]

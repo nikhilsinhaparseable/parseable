@@ -25,6 +25,7 @@ use crate::handlers::http::max_event_payload_size;
 use crate::handlers::http::middleware::{DisAllowRootUser, IntraClusterRequest, RouteExt};
 use crate::handlers::http::modal::initialize_hot_tier_metadata_on_startup;
 use crate::handlers::http::rbac::patch_user;
+use crate::handlers::http::resource_check;
 use crate::handlers::http::{base_path, prism_base_path};
 use crate::handlers::http::{rbac, role};
 use crate::hottier::GLOBAL_HOTTIER;
@@ -33,6 +34,7 @@ use crate::hottier::HotTierMessage;
 use crate::hottier::hottier_runtime;
 use crate::rbac::role::Action;
 use crate::{analytics, migration, schema_registry, storage};
+use actix_web::middleware::from_fn;
 use actix_web::web::{ServiceConfig, resource};
 use actix_web::{Scope, web};
 use actix_web_prometheus::PrometheusMetrics;
@@ -86,8 +88,12 @@ impl ParseableServer for QueryServer {
                     .service(Server::get_prism_datasets())
                     .service(Server::get_apikeys_webscope())
                     .service(Server::get_otel_generator_webscope())
-                    .service(Server::get_traces_webscope())
-                    .service(Server::get_dataset_stats_webscope()),
+                    .service(Server::get_traces_webscope().wrap(from_fn(
+                        resource_check::check_query_resource_utilization_middleware,
+                    )))
+                    .service(Server::get_dataset_stats_webscope().wrap(from_fn(
+                        resource_check::check_query_resource_utilization_middleware,
+                    ))),
             )
             .service(Server::get_generated());
     }

@@ -117,8 +117,12 @@ impl ParseableServer for Server {
                     .service(Server::get_prism_datasets())
                     .service(Server::get_apikeys_webscope())
                     .service(Self::get_otel_generator_webscope())
-                    .service(Self::get_traces_webscope())
-                    .service(Self::get_dataset_stats_webscope()),
+                    .service(Self::get_traces_webscope().wrap(from_fn(
+                        resource_check::check_query_resource_utilization_middleware,
+                    )))
+                    .service(Self::get_dataset_stats_webscope().wrap(from_fn(
+                        resource_check::check_query_resource_utilization_middleware,
+                    ))),
             )
             .service(Self::get_ingest_otel_factory().wrap(from_fn(
                 resource_check::check_resource_utilization_middleware,
@@ -511,7 +515,14 @@ impl Server {
             )
     }
     pub fn get_counts_webscope() -> Resource {
-        web::resource("/counts").route(web::post().to(query::get_counts).authorize(Action::Query))
+        web::resource("/counts").route(
+            web::post()
+                .to(query::get_counts)
+                .wrap(from_fn(
+                    resource_check::check_query_resource_utilization_middleware,
+                ))
+                .authorize(Action::Query),
+        )
     }
 
     // get the query factory
@@ -520,6 +531,9 @@ impl Server {
         web::resource("/query").route(
             web::post()
                 .to(query::query)
+                .wrap(from_fn(
+                    resource_check::check_query_resource_utilization_middleware,
+                ))
                 .authorize(Action::Query)
                 .wrap(IntraClusterRequest),
         )
@@ -530,6 +544,9 @@ impl Server {
         web::resource("/query/context").route(
             web::post()
                 .to(query_context::query_context)
+                .wrap(from_fn(
+                    resource_check::check_query_resource_utilization_middleware,
+                ))
                 .authorize(Action::Query)
                 .wrap(IntraClusterRequest),
         )

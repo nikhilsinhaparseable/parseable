@@ -25,7 +25,7 @@ use crate::utils::arrow::record_batches_to_json;
 use actix_web::http::StatusCode;
 use actix_web::http::header::ContentType;
 use actix_web::web::{self, Json};
-use actix_web::{Either, FromRequest, HttpRequest, HttpResponse, Responder};
+use actix_web::{Either, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder};
 use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use bytes::Bytes;
 use chrono::Utc;
@@ -36,9 +36,11 @@ use futures::stream::once;
 use futures::{Stream, StreamExt, future};
 use futures_util::Future;
 use itertools::Itertools;
+use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,13 +48,17 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::event::{DEFAULT_TIMESTAMP_KEY, commit_schema};
+use crate::handlers::http::middleware::VerifiedIntraClusterRequest;
+use crate::memory::{
+    current_process_memory_bytes, process_memory_pressure, query_memory_limit,
+    subscribe_to_process_memory_pressure, track_active_query, wait_for_process_memory_pressure,
+};
 use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::error::ExecuteError;
 use crate::query::resolve_stream_names;
 use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
 use crate::rbac::Users;
-use crate::response::QueryResponse;
 use crate::storage::ObjectStorageError;
 use crate::utils::actix::extract_session_key_from_req;
 use crate::utils::time::{TimeParseError, TimeRange, parse_time_expression};
@@ -76,13 +82,30 @@ pub struct Query {
     pub filter_tags: Option<Vec<String>>,
 }
 
-/// A function to execute the query and fetch QueryResponse
+/// Execute a query and fetch its records and fields.
 /// This won't look in the cache
 /// TODO: Improve this function and make this a part of the query API
 pub async fn get_records_and_fields(
     query_request: &Query,
     creds: &SessionKey,
     tenant_id: &Option<String>,
+) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+    get_records_and_fields_inner(query_request, creds, tenant_id, true).await
+}
+
+pub(crate) async fn get_records_and_fields_without_billing(
+    query_request: &Query,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+    get_records_and_fields_inner(query_request, creds, tenant_id, false).await
+}
+
+async fn get_records_and_fields_inner(
+    query_request: &Query,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+    record_metrics: bool,
 ) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
@@ -103,7 +126,19 @@ pub async fn get_records_and_fields(
 
     user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
 
+    let started = Instant::now();
+    if record_metrics {
+        let current_date = chrono::Utc::now().date_naive().to_string();
+        increment_query_calls_by_date(
+            &current_date,
+            tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+        );
+    }
     let (records, fields) = execute(query, false, tenant_id).await?;
+    let table_name = tables.first().map(String::as_str).unwrap_or("unknown");
+    QUERY_EXECUTE_TIME
+        .with_label_values(&[table_name, tenant_id.as_deref().unwrap_or(DEFAULT_TENANT)])
+        .observe(started.elapsed().as_secs_f64());
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -157,7 +192,15 @@ pub async fn get_records_and_fields_for_authorized_query(
 pub async fn query(req: HttpRequest, query_request: Query) -> Result<HttpResponse, QueryError> {
     let tenant_id = get_tenant_id_from_request(&req);
     let creds = extract_session_key_from_req(&req)?;
-    query_internal(query_request, &creds, &tenant_id).await
+    let internal_skip_billing = req
+        .extensions()
+        .get::<VerifiedIntraClusterRequest>()
+        .is_some()
+        && web::Query::<HashMap<String, bool>>::from_query(req.query_string())
+            .ok()
+            .and_then(|params| params.get("internalSkipBilling").copied())
+            .unwrap_or(false);
+    query_internal_with_billing(query_request, &creds, &tenant_id, !internal_skip_billing).await
 }
 
 /// Shared query implementation for HTTP handlers and in-process callers.
@@ -165,6 +208,15 @@ pub async fn query_internal(
     query_request: Query,
     creds: &SessionKey,
     tenant_id: &Option<String>,
+) -> Result<HttpResponse, QueryError> {
+    query_internal_with_billing(query_request, creds, tenant_id, true).await
+}
+
+async fn query_internal_with_billing(
+    query_request: Query,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+    record_billing: bool,
 ) -> Result<HttpResponse, QueryError> {
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
@@ -186,10 +238,12 @@ pub async fn query_internal(
 
     // Track billing metrics for query calls
     let current_date = chrono::Utc::now().date_naive().to_string();
-    increment_query_calls_by_date(
-        &current_date,
-        tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
-    );
+    if record_billing {
+        increment_query_calls_by_date(
+            &current_date,
+            tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+        );
+    }
 
     // if the query is `select count(*) from <dataset>`
     // we use the `get_bin_density` method to get the count of records in the dataset
@@ -303,16 +357,252 @@ async fn handle_non_streaming_query(
             tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
         ])
         .observe(time);
-    let response = QueryResponse {
+    let response = create_json_response_stream(
         records,
         fields,
-        fill_null: query_request.send_null,
-        with_fields: query_request.fields,
-    }
-    .to_json()?;
+        query_request.send_null,
+        query_request.fields,
+    )?;
     Ok(HttpResponse::Ok()
+        .content_type("application/json")
         .insert_header((TIME_ELAPSED_HEADER, total_time.as_str()))
-        .json(response))
+        .streaming(response))
+}
+
+type JsonResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>>>>;
+
+/// Serialize collected Arrow results directly into the HTTP body one batch at
+/// a time. This preserves the standard JSON response while avoiding a second,
+/// much larger in-memory tree of `serde_json::Map` values.
+fn create_json_response_stream(
+    records: Vec<RecordBatch>,
+    fields: Vec<String>,
+    fill_null: bool,
+    with_fields: bool,
+) -> Result<JsonResponseStream, QueryError> {
+    let mut prefix = Vec::new();
+    if with_fields {
+        prefix.extend_from_slice(b"{\"fields\":");
+        serde_json::to_writer(&mut prefix, &fields)?;
+        prefix.extend_from_slice(b",\"records\":[");
+    } else {
+        prefix.push(b'[');
+    }
+
+    // Finish all fallible encoding before committing the HTTP 200 response.
+    // Each chunk retains the writer allocation and slices away only the JSON
+    // array brackets, avoiding another copy of every encoded batch.
+    let mut chunks = Vec::with_capacity(records.len().saturating_add(2));
+    chunks.push(Bytes::from(prefix));
+    let mut first = true;
+    for batch in records {
+        if process_memory_pressure().is_some() {
+            return Err(ExecuteError::ProcessMemoryPressure.into());
+        }
+        if batch.num_rows() == 0 {
+            continue;
+        }
+
+        let mut encoded = encode_json_batch(&batch, &fields, fill_null)?;
+        if encoded.len() <= 2 {
+            continue;
+        }
+        let end = encoded.len() - 1;
+        if first {
+            chunks.push(Bytes::from(encoded).slice(1..end));
+            first = false;
+        } else {
+            encoded[0] = b',';
+            chunks.push(Bytes::from(encoded).slice(..end));
+        }
+    }
+
+    let suffix = if with_fields {
+        Bytes::from_static(b"]}")
+    } else {
+        Bytes::from_static(b"]")
+    };
+    chunks.push(suffix);
+    if process_memory_pressure().is_some() {
+        return Err(ExecuteError::ProcessMemoryPressure.into());
+    }
+
+    // Keep the query visible to the process monitor while Actix owns buffered
+    // response chunks. A slow client can otherwise retain significant memory
+    // after the handler and its middleware future have completed.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let pressure = subscribe_to_process_memory_pressure();
+    tokio::spawn(async move {
+        let _active_query = track_active_query();
+        for chunk in chunks {
+            tokio::select! {
+                biased;
+                _ = wait_for_process_memory_pressure(pressure.clone()) => break,
+                sent = tx.send(chunk) => {
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let response = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok);
+
+    Ok(Box::pin(response))
+}
+
+#[derive(Debug)]
+struct PressureCheckedWriter {
+    bytes: Vec<u8>,
+    max_len: usize,
+}
+
+impl PressureCheckedWriter {
+    fn new() -> Result<Self, QueryError> {
+        if process_memory_pressure().is_some() {
+            return Err(ExecuteError::ProcessMemoryPressure.into());
+        }
+        let max_len = match (current_process_memory_bytes(), query_memory_limit()) {
+            (Some(usage), Some(limit)) => limit.saturating_sub(usage),
+            _ => usize::MAX,
+        };
+        if max_len == 0 {
+            return Err(ExecuteError::ProcessMemoryPressure.into());
+        }
+        Ok(Self {
+            bytes: Vec::new(),
+            max_len,
+        })
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Write for PressureCheckedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if process_memory_pressure().is_some()
+            || self.bytes.len().saturating_add(buf.len()) > self.max_len
+        {
+            return Err(io::Error::other("query response memory budget exhausted"));
+        }
+        let required_capacity = self.bytes.len().saturating_add(buf.len());
+        if required_capacity > self.bytes.capacity() {
+            self.bytes
+                .try_reserve_exact(required_capacity - self.bytes.capacity())
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_json_batch(
+    batch: &RecordBatch,
+    fields: &[String],
+    fill_null: bool,
+) -> Result<Vec<u8>, QueryError> {
+    let mut writer = arrow_json::WriterBuilder::new()
+        .build::<_, arrow_json::writer::JsonArray>(PressureCheckedWriter::new()?);
+    if let Err(error) = writer.write(batch).and_then(|_| writer.finish()) {
+        if process_memory_pressure().is_some()
+            || error.to_string().contains("query response memory budget")
+        {
+            return Err(ExecuteError::ProcessMemoryPressure.into());
+        }
+        return Err(QueryError::CustomError(error.to_string()));
+    }
+    let encoded = writer.into_inner().into_inner();
+    if !fill_null {
+        return Ok(encoded);
+    }
+
+    // Preserve the original response contract: fill missing top-level fields
+    // only. Arrow's explicit-null mode also fills nested structs, which changes
+    // the API response.
+    let mut output = PressureCheckedWriter::new()?;
+    output
+        .write_all(b"[")
+        .map_err(|_| ExecuteError::ProcessMemoryPressure)?;
+    let mut deserializer = serde_json::Deserializer::from_slice(&encoded);
+    serde::de::Deserializer::deserialize_seq(
+        &mut deserializer,
+        FillTopLevelNullsVisitor {
+            fields,
+            output: &mut output,
+        },
+    )
+    .map_err(|error| {
+        if error.to_string().contains("query response memory budget") {
+            QueryError::from(ExecuteError::ProcessMemoryPressure)
+        } else {
+            QueryError::from(error)
+        }
+    })?;
+    output
+        .write_all(b"]")
+        .map_err(|_| ExecuteError::ProcessMemoryPressure)?;
+    Ok(output.into_inner())
+}
+
+pub(crate) async fn record_batches_to_json_with_memory_budget(
+    records: &[RecordBatch],
+) -> Result<Vec<serde_json::Map<String, Value>>, QueryError> {
+    let mut rows = Vec::new();
+    for batch in records {
+        let fields = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().to_owned())
+            .collect::<Vec<_>>();
+        let encoded = encode_json_batch(batch, &fields, false)?;
+        rows.extend(serde_json::from_slice::<Vec<serde_json::Map<String, Value>>>(&encoded)?);
+        tokio::task::yield_now().await;
+        if process_memory_pressure().is_some() {
+            return Err(ExecuteError::ProcessMemoryPressure.into());
+        }
+    }
+    Ok(rows)
+}
+
+struct FillTopLevelNullsVisitor<'a, 'b> {
+    fields: &'a [String],
+    output: &'b mut PressureCheckedWriter,
+}
+
+impl<'de> Visitor<'de> for FillTopLevelNullsVisitor<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of JSON objects")
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut first = true;
+        while let Some(mut row) = sequence.next_element::<serde_json::Map<String, Value>>()? {
+            if process_memory_pressure().is_some() {
+                return Err(A::Error::custom("query response memory budget exhausted"));
+            }
+            for field in self.fields {
+                row.entry(field.clone()).or_insert(Value::Null);
+            }
+            if !first {
+                self.output.write_all(b",").map_err(A::Error::custom)?;
+            }
+            serde_json::to_writer(&mut *self.output, &row).map_err(A::Error::custom)?;
+            first = false;
+        }
+        Ok(())
+    }
 }
 
 /// Handles streaming queries, returning results as newline-delimited JSON (NDJSON).
@@ -438,19 +728,8 @@ mod tests {
             ),
         ])
         .unwrap();
-        let response = create_batch_processor()(Ok(batch.clone())).unwrap();
-
-        for send_null in [false, true] {
-            let expected = QueryResponse {
-                records: vec![batch.clone()],
-                fields: Vec::new(),
-                fill_null: send_null,
-                with_fields: false,
-            }
-            .to_json()
-            .unwrap();
-            assert_eq!(response.as_ref(), format!("{expected}\n").as_bytes());
-        }
+        let response = create_batch_processor()(Ok(batch)).unwrap();
+        assert!(response.ends_with(b"\n"));
         assert_eq!(
             serde_json::from_slice::<Value>(&response).unwrap(),
             json!([
@@ -458,6 +737,56 @@ mod tests {
                 {"message": "snowman ☃", "nullable": "present\tvalue", "count": 0, "active": false},
             ])
         );
+    }
+
+    #[actix_web::test]
+    async fn standard_json_response_serializes_batches_without_json_tree() {
+        let first = RecordBatch::try_from_iter([
+            (
+                "message",
+                Arc::new(StringArray::from(vec![Some("first"), None])) as ArrayRef,
+            ),
+            ("count", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ])
+        .unwrap();
+        let second = RecordBatch::try_from_iter([
+            (
+                "message",
+                Arc::new(StringArray::from(vec![Some("third")])) as ArrayRef,
+            ),
+            ("count", Arc::new(Int64Array::from(vec![3])) as ArrayRef),
+        ])
+        .unwrap();
+
+        for (fill_null, with_fields) in [(false, false), (true, true)] {
+            let fields = vec!["message".to_owned(), "count".to_owned()];
+            let records = vec![first.clone(), second.clone()];
+            let expected = if with_fields {
+                json!({
+                    "fields": ["message", "count"],
+                    "records": [
+                        {"message": "first", "count": 1},
+                        {"message": null, "count": 2},
+                        {"message": "third", "count": 3},
+                    ],
+                })
+            } else {
+                json!([
+                    {"message": "first", "count": 1},
+                    {"count": 2},
+                    {"message": "third", "count": 3},
+                ])
+            };
+
+            let mut stream =
+                create_json_response_stream(records, fields, fill_null, with_fields).unwrap();
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                body.extend_from_slice(&chunk.unwrap());
+            }
+
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -544,7 +873,8 @@ pub async fn get_counts(
 
         let creds = extract_session_key_from_req(&req)?;
 
-        let (records, _) = get_records_and_fields(&query_request, &creds, &tenant_id).await?;
+        let (records, _) =
+            get_records_and_fields_without_billing(&query_request, &creds, &tenant_id).await?;
 
         if let Some(records) = records {
             let json_records = record_batches_to_json(&records)?;
@@ -816,6 +1146,8 @@ Description: {0}"#
     SerdeJsonError(#[from] serde_json::Error),
     #[error("CustomError: {0}")]
     CustomError(String),
+    #[error("Service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("No available queriers found")]
     NoAvailableQuerier,
     #[error("{0}")]
@@ -829,6 +1161,7 @@ impl actix_web::ResponseError for QueryError {
         match self {
             QueryError::JsonParse(_) => StatusCode::INTERNAL_SERVER_ERROR,
             QueryError::Execute(e) => e.status_code(),
+            QueryError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             QueryError::MetastoreError(e) => e.status_code(),
             _ => StatusCode::BAD_REQUEST,
         }

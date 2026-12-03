@@ -186,6 +186,18 @@ pub mod validation {
         }
     }
 
+    pub fn validate_nonzero_percentage(percentage: &str) -> Result<f32, String> {
+        let percentage = validate_percentage(percentage)?;
+        if percentage > 0.0 {
+            Ok(percentage)
+        } else {
+            Err(
+                "Invalid percentage value. It should be greater than 0.0 and at most 100.0"
+                    .to_string(),
+            )
+        }
+    }
+
     pub fn validate_seconds(s: &str) -> Result<u64, String> {
         if let Ok(seconds) = s.parse::<u64>() {
             Ok(seconds)

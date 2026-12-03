@@ -24,10 +24,14 @@ use crate::{
     alerts::alerts_utils::get_filter_string,
     event::{DEFAULT_TIMESTAMP_KEY, format::LogSource},
     handlers::http::{
-        cluster::send_query_request,
+        cluster::send_query_request_without_billing,
         middleware::{CLUSTER_SECRET, CLUSTER_SECRET_HEADER},
-        query::{Query, QueryError, create_streams_for_distributed, get_records_and_fields},
+        query::{
+            Query, QueryError, create_streams_for_distributed,
+            get_records_and_fields_without_billing,
+        },
     },
+    metrics::increment_query_calls_by_date,
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound},
     query::CountConditions,
@@ -167,6 +171,7 @@ pub enum TraceError {
 impl actix_web::ResponseError for TraceError {
     fn status_code(&self) -> StatusCode {
         match self {
+            Self::Query(QueryError::ServiceUnavailable(_)) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Query(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::TimeParse(_) | Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::StreamNotFound(_) | Self::TraceNotFound(_) => StatusCode::NOT_FOUND,
@@ -258,6 +263,11 @@ async fn list_traces_with_target(
             tenant_id,
         ),
     )?;
+    let current_date = Utc::now().date_naive().to_string();
+    increment_query_calls_by_date(
+        &current_date,
+        tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+    );
     let count = count_records
         .first()
         .and_then(|record| record.get("count"))
@@ -355,6 +365,12 @@ async fn get_trace_detail_with_target(
         tenant_id,
     )
     .await?;
+
+    let current_date = Utc::now().date_naive().to_string();
+    increment_query_calls_by_date(
+        &current_date,
+        tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+    );
 
     Ok(serde_json::to_value(TraceDetailResponse {
         start_time: start_time.to_rfc3339(),
@@ -738,19 +754,20 @@ async fn execute_trace_query(
 
     match target {
         TraceQueryTarget::Local(credentials) => {
-            let (records, _) = get_records_and_fields(&request, &credentials, tenant_id)
-                .await
-                .map_err(|error| {
-                    error!("traces/{query_name} query failed: {error:?}");
-                    TraceError::Query(error)
-                })?;
+            let (records, _) =
+                get_records_and_fields_without_billing(&request, &credentials, tenant_id)
+                    .await
+                    .map_err(|error| {
+                        error!("traces/{query_name} query failed: {error:?}");
+                        TraceError::Query(error)
+                    })?;
             let records = records.unwrap_or_default();
             let records = record_batches_to_json(&records)
                 .map_err(|error| TraceError::BadRequest(error.to_string()))?;
             Ok(records.into_iter().map(Value::Object).collect())
         }
         TraceQueryTarget::Remote(auth) => {
-            let (response, _) = send_query_request(Some(auth), &request, tenant_id)
+            let (response, _) = send_query_request_without_billing(Some(auth), &request, tenant_id)
                 .await
                 .map_err(|error| {
                     error!("traces/{query_name} query failed: {error:?}");

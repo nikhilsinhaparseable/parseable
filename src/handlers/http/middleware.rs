@@ -685,6 +685,9 @@ where
 // from env variable P_USERNAME.
 pub struct IntraClusterRequest;
 
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedIntraClusterRequest;
+
 impl<S, B> Transform<S, ServiceRequest> for IntraClusterRequest
 where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error>,
@@ -745,6 +748,7 @@ where
                             header::COOKIE,
                             HeaderValue::from_str(&format!("session={}", id)).unwrap(),
                         );
+                        req.extensions_mut().insert(VerifiedIntraClusterRequest);
 
                         // remove basic auth header
                         req.headers_mut().remove(header::AUTHORIZATION);
