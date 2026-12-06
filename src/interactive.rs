@@ -597,7 +597,7 @@ pub fn prompt_enterprise_envs() -> Vec<(String, String)> {
     let is_interactive = io::stdin().is_terminal();
     let mut collected: Vec<(String, String)> = Vec::new();
 
-    // Phase 1: distributed-mode cluster secret.
+    // Phase 1: deployment secret required by every enterprise mode.
     let base_prompts = get_enterprise_base_prompts();
     collect_prompts(
         &base_prompts,
@@ -695,18 +695,14 @@ fn collect_prompts(
     println!();
 }
 
-/// Returns base enterprise prompts. Standalone mode needs no cluster secret.
+/// Returns base enterprise prompts required by every enterprise mode.
 fn get_enterprise_base_prompts() -> Vec<EnvPrompt> {
-    if enterprise_all_mode_selected() {
-        Vec::new()
-    } else {
-        vec![EnvPrompt {
-            env_var: "P_CLUSTER_SECRET",
-            display_name: "Cluster Secret",
-            required: true,
-            is_secret: true,
-        }]
-    }
+    vec![EnvPrompt {
+        env_var: "P_CLUSTER_SECRET",
+        display_name: "Cluster Secret",
+        required: true,
+        is_secret: true,
+    }]
 }
 
 /// Returns mode-specific enterprise env var prompts.
