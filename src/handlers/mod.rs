@@ -100,6 +100,7 @@ pub enum DatasetTag {
     DatabaseObservability,
     APM,
     ServiceMap,
+    GithubEvents,
 }
 
 impl TryFrom<&str> for DatasetTag {
@@ -112,8 +113,9 @@ impl TryFrom<&str> for DatasetTag {
             "database-observability" => Ok(DatasetTag::DatabaseObservability),
             "apm" => Ok(DatasetTag::APM),
             "service-map" => Ok(DatasetTag::ServiceMap),
+            "github-events" => Ok(DatasetTag::GithubEvents),
             _ => Err(
-                "Invalid dataset tag. Supported values: agent-observability, k8s-observability, database-observability, apm, service-map",
+                "Invalid dataset tag. Supported values: agent-observability, k8s-observability, database-observability, apm, service-map, github-events",
             ),
         }
     }
@@ -127,6 +129,7 @@ impl Display for DatasetTag {
             DatasetTag::DatabaseObservability => "database-observability",
             DatasetTag::APM => "apm",
             DatasetTag::ServiceMap => "service-map",
+            DatasetTag::GithubEvents => "github-events",
         })
     }
 }

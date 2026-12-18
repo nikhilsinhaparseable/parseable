@@ -41,7 +41,7 @@ use crate::{
         format::{EventFormat, LogSource, json},
     },
     handlers::{
-        CONTENT_TYPE_JSON, CONTENT_TYPE_PROTOBUF, EXTRACT_LOG_KEY, LOG_SOURCE_KEY,
+        CONTENT_TYPE_JSON, CONTENT_TYPE_PROTOBUF, DatasetTag, EXTRACT_LOG_KEY, LOG_SOURCE_KEY,
         STREAM_NAME_HEADER_KEY, TelemetryType,
         http::{
             ingest::PostError,
@@ -315,7 +315,7 @@ fn decode_and_flatten_otel_protobuf(
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn push_logs(
     stream_name: &str,
-    json: Value,
+    mut json: Value,
     log_source: &LogSource,
     p_custom_fields: &HashMap<String, String>,
     time_partition: Option<String>,
@@ -334,6 +334,10 @@ pub fn push_logs(
     let schema = &metadata.schema;
     let infer_timestamp = metadata.infer_timestamp;
     let p_timestamp = Utc::now();
+
+    if metadata.dataset_tags.contains(&DatasetTag::GithubEvents) {
+        stringify_nested_values(&mut json);
+    }
 
     // Keep this in the common write path so pre-flattened inputs cannot bypass the limit.
     verify_dataset_fields_count(
@@ -427,6 +431,28 @@ pub fn push_logs(
         }
     }
     Ok(())
+}
+
+/// Keeps the top-level ingestion batch and record objects intact while
+/// encoding every nested object or array as compact JSON text.
+fn stringify_nested_values(body: &mut Value) {
+    fn stringify_record(value: &mut Value) {
+        let Value::Object(object) = value else {
+            return;
+        };
+
+        for nested in object.values_mut() {
+            if nested.is_array() || nested.is_object() {
+                *nested = Value::String(nested.to_string());
+            }
+        }
+    }
+
+    match body {
+        Value::Array(records) => records.iter_mut().for_each(stringify_record),
+        Value::Object(_) => stringify_record(body),
+        _ => {}
+    }
 }
 
 /// Zero-allocation JSON byte size counter.
@@ -618,6 +644,31 @@ mod tests {
             PostError::FieldsCountLimitExceeded(stream, fields, allowed)
                 if stream == "test-stream" && fields == 101 && allowed == 100
         ));
+    }
+
+    #[test]
+    fn stringifies_nested_objects_and_arrays_without_stringifying_the_event_batch() {
+        let mut body = serde_json::json!([{
+            "action": "created",
+            "commits": [{"id": "abc"}, {"id": "def"}],
+            "repository": {
+                "topics": ["security", "rust"],
+                "owner": {"login": "parseablehq"}
+            }
+        }]);
+
+        stringify_nested_values(&mut body);
+
+        let record = &body[0];
+        assert_eq!(record["action"], "created");
+        assert_eq!(record["commits"], "[{\"id\":\"abc\"},{\"id\":\"def\"}]");
+        assert_eq!(
+            serde_json::from_str::<Value>(record["repository"].as_str().unwrap()).unwrap(),
+            serde_json::json!({
+                "topics": ["security", "rust"],
+                "owner": {"login": "parseablehq"}
+            })
+        );
     }
 
     #[test]
